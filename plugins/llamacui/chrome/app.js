@@ -13,10 +13,11 @@ const DEFAULT_SYSTEM_PROMPT =
   "Output Formatting: Use /n/n```language /n``` formatting for programming code.";
 
 const DEFAULTS = {
-  backend: "ollama", // "ollama" | "llamacpp" (llama-server) | "lmstudio" — the latter two share the OpenAI-compatible API
+  backend: "ollama", // "ollama" | "llamacpp" (llama-server) | "lmstudio" | "strata" — the latter three share the OpenAI-compatible API
   ollamaUrl: "http://localhost:11434",
   llamaCppUrl: "http://localhost:9931", // default llama-server --port
   lmstudioUrl: "http://127.0.0.1:1234", // LM Studio's default dev server port
+  strataUrl: "http://localhost:8090", // Strata's default port
   model: "",
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
   temperature: 0.7,
@@ -34,11 +35,22 @@ const DEFAULTS = {
   hiveDb: "*", // "*" = all accessible databases
   exaKey: "", // optional; keyless endpoint by default
   webResults: 5,
+  webSearch: false, // 🌐 toggle: offer the web_search tool to the model
+  docSearch: false, // 📄 toggle: offer the document_search tool to the model
   voiceLoop: true, // keep listening after each spoken reply (continuous mode)
   ttsSource: "model", // "model" = lfm3-audio /v1/audio/speech, "browser" = speechSynthesis
   ttsModelVoice: "female", // female | male | <gender>-<language>
   ttsVoice: "", // browser mode: speechSynthesis voiceURI; "" = default
   ttsRate: 1.0, // browser mode: speaking rate
+};
+
+// Backends that speak the OpenAI-compatible API (/v1/models for the model
+// list, /v1/chat/completions with SSE for chat). urlKey names the matching
+// DEFAULTS/cfg field that holds the server URL.
+const OPENAI_BACKENDS = {
+  llamacpp: { urlKey: "llamaCppUrl", label: "llama.cpp" },
+  lmstudio: { urlKey: "lmstudioUrl", label: "LM Studio" },
+  strata: { urlKey: "strataUrl", label: "Strata" },
 };
 
 const state = {
@@ -174,8 +186,36 @@ function saveConfig() {
   return browser.storage.local.set({ llcuiConfig: state.cfg });
 }
 
+// Reflect the persisted toggle state in the 🌐/📄 switches.
+function syncSearchToggles() {
+  $("webembedcheck").checked = !!state.cfg.webSearch;
+  $("embedcheck").checked = !!state.cfg.docSearch;
+}
+
 // ─────────────── Ollama client ───────────────
 const base = (url) => (url || "").replace(/\/+$/, "");
+
+// Accumulate a fragmented delta.tool_calls list (SSE sends the id and name
+// once, then the arguments JSON in many small pieces) into running entries.
+// OpenAI-style chunks carry a global `index`; Ollama sends whole calls
+// without one, so fall back to the position within the chunk.
+function absorbToolCallDeltas(list, deltas) {
+  (deltas || []).forEach((tc, pos) => {
+    const i = typeof tc.index === "number" ? tc.index : pos;
+    if (!list[i]) list[i] = { id: "", type: "function", function: { name: "", arguments: "" } };
+    if (tc.id) list[i].id = tc.id;
+    if (tc.function && tc.function.name) list[i].function.name += tc.function.name;
+    if (tc.function && tc.function.arguments) list[i].function.arguments += tc.function.arguments;
+  });
+}
+
+// Tool results are matched by id; some backends (Ollama) omit it — synthesize.
+function finalizeToolCalls(list) {
+  return (list || []).filter(Boolean).map((c, i) => {
+    if (!c.id) c.id = `call_${(c.function && c.function.name) || "tool"}_${i}`;
+    return c;
+  });
+}
 
 // Returns full model entries ({ name, capabilities, ... }) — capabilities
 // is what the voice feature checks ("audio") to find a usable model.
@@ -189,14 +229,14 @@ async function ollamaTags() {
 // Model catalog for the configured backend, as { name, display } pairs.
 // name is what we send in requests; display is what the picker shows
 // (llama.cpp ids are often full filesystem paths to the .gguf).
-// override: partial cfg { backend, ollamaUrl, llamaCppUrl } — the settings
-// form passes its unsaved field values so Refresh reflects them.
+// override: partial cfg { backend, <backend>Url } — the settings form passes
+// its unsaved field values so Refresh reflects them.
 async function listModels(override) {
   const c = { ...state.cfg, ...(override || {}) };
-  if (c.backend === "llamacpp" || c.backend === "lmstudio") {
-    const isStudio = c.backend === "lmstudio";
-    const res = await fetch(base(isStudio ? c.lmstudioUrl : c.llamaCppUrl) + "/v1/models");
-    if (!res.ok) throw new Error(`${isStudio ? "LM Studio" : "llama.cpp"} API error: ${res.status}`);
+  const ob = OPENAI_BACKENDS[c.backend];
+  if (ob) {
+    const res = await fetch(base(c[ob.urlKey]) + "/v1/models");
+    if (!res.ok) throw new Error(`${ob.label} API error: ${res.status}`);
     const data = await res.json();
     return (data.data || []).map((m) => ({
       name: m.id,
@@ -236,21 +276,21 @@ async function refreshModels() {
 // Stream a chat completion from the configured backend. Calls paintTile()
 // per chunk; resolves with the final Ollama chunk (done: true) stored in
 // state.doneInfo.
-async function streamOllama(messages) {
-  const b = state.cfg.backend;
-  if (b === "llamacpp") return streamOpenAICompat(messages, state.cfg.llamaCppUrl, "llama.cpp");
-  if (b === "lmstudio") return streamOpenAICompat(messages, state.cfg.lmstudioUrl, "LM Studio");
-  return streamOllamaNative(messages);
+async function streamOllama(messages, opts = {}) {
+  const ob = OPENAI_BACKENDS[state.cfg.backend];
+  if (ob) return streamOpenAICompat(messages, state.cfg[ob.urlKey], ob.label, opts);
+  return streamOllamaNative(messages, opts);
 }
 
 // OpenAI-compatible /v1/chat/completions with SSE streaming ("data: {json}"
-// lines, ending with "data: [DONE]") — served by both llama.cpp's
-// llama-server and LM Studio. include_usage asks for a final chunk with
+// lines, ending with "data: [DONE]") — served by llama.cpp's llama-server,
+// LM Studio and Strata. include_usage asks for a final chunk with
 // token counts so the speed badge works like it does with Ollama.
-async function streamOpenAICompat(messages, url, label) {
+async function streamOpenAICompat(messages, url, label, opts = {}) {
   const cfg = state.cfg;
   const controller = new AbortController();
   state.abort = controller;
+  const tools = opts.tools || [];
 
   const res = await fetch(base(url) + "/v1/chat/completions", {
     method: "POST",
@@ -262,6 +302,7 @@ async function streamOpenAICompat(messages, url, label) {
       stream_options: { include_usage: true },
       temperature: cfg.temperature,
       top_p: cfg.topP,
+      ...(tools.length ? { tools, tool_choice: "auto" } : {}),
     }),
     signal: controller.signal,
   });
@@ -277,6 +318,7 @@ async function streamOpenAICompat(messages, url, label) {
   let buffer = "";
   let thinkingStarted = false;
   let thinkingClosed = false;
+  const toolCalls = [];
 
   while (true) {
     const { done, value } = await reader.read();
@@ -302,6 +344,7 @@ async function streamOpenAICompat(messages, url, label) {
       }
       const delta = ((parsed.choices && parsed.choices[0]) || {}).delta;
       if (!delta) continue;
+      if (delta.tool_calls) absorbToolCallDeltas(toolCalls, delta.tool_calls);
       const content = delta.content || "";
       // llama.cpp surfaces chain-of-thought (thinking-capable chat templates)
       // as reasoning_content on the delta.
@@ -324,12 +367,14 @@ async function streamOpenAICompat(messages, url, label) {
       }
     }
   }
+  return { toolCalls: finalizeToolCalls(toolCalls) };
 }
 
-async function streamOllamaNative(messages) {
+async function streamOllamaNative(messages, opts = {}) {
   const cfg = state.cfg;
   const controller = new AbortController();
   state.abort = controller;
+  const tools = opts.tools || [];
 
   const res = await fetch(base(cfg.ollamaUrl) + "/api/chat", {
     method: "POST",
@@ -346,6 +391,7 @@ async function streamOllamaNative(messages) {
         ...(cfg.speculativeType ? { speculative_type: cfg.speculativeType } : {}),
         ...(cfg.thinking ? { thinking: cfg.thinking } : {}),
       },
+      ...(tools.length ? { tools } : {}),
     }),
     signal: controller.signal,
   });
@@ -365,6 +411,7 @@ async function streamOllamaNative(messages) {
   let buffer = "";
   let thinkingStarted = false;
   let thinkingClosed = false;
+  const toolCalls = [];
 
   while (true) {
     const { done, value } = await reader.read();
@@ -379,6 +426,7 @@ async function streamOllamaNative(messages) {
       if (parsed.error) throw new Error(parsed.error);
       const msg = parsed.message;
       if (!msg) continue;
+      if (msg.tool_calls) absorbToolCallDeltas(toolCalls, msg.tool_calls);
       if (msg.thinking || msg.content) {
         const ec = typeof parsed.eval_count === "number" ? parsed.eval_count : 0;
         const delta = ec - state.lastEval;
@@ -401,6 +449,7 @@ async function streamOllamaNative(messages) {
       if (parsed.done) state.doneInfo = parsed;
     }
   }
+  return { toolCalls: finalizeToolCalls(toolCalls) };
 }
 
 // ─────────────── Hive document search client ───────────────
@@ -570,22 +619,109 @@ function parseExaResults(text) {
   return results;
 }
 
-// ─────────────── context (RAG) ───────────────
-// Run the enabled searches in parallel; failures are non-fatal.
-async function gatherContext(query) {
-  const jobs = [];
-  if ($("webembedcheck").checked) jobs.push(searchWeb(query));
-  if ($("embedcheck").checked && state.cfg.hiveUrl) jobs.push(searchHive(query));
-  if (!jobs.length) return [];
-  const settled = await Promise.allSettled(jobs);
-  // Up to 8 sources overall; the character budget in buildContextText()
-  // trims further. Hive results are already grouped per document (see
-  // groupHiveResults), so these are distinct documents, not chunks.
-  return settled.flatMap((r) => (r.status === "fulfilled" ? r.value : [])).slice(0, 8);
+// ─────────────── model tools (search on demand) ───────────────
+// The 🌐/📄 toggles next to the input box are permission gates: when on, the
+// matching tool is offered to the model, which decides per message whether it
+// needs it (native function calling). Results go back as tool messages and
+// the sources appear as cards on the reply.
+const WEB_SEARCH_TOOL = {
+  type: "function",
+  function: {
+    name: "web_search",
+    description:
+      "Search the web for information that may be recent, outside your training data, or that you are unsure about (news, prices, documentation, facts). Returns titled snippets with URLs.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Focused search query — keywords work best" },
+      },
+      required: ["query"],
+    },
+  },
+};
+
+const DOC_SEARCH_TOOL = {
+  type: "function",
+  function: {
+    name: "document_search",
+    description:
+      "Search the user's private document library (indexed files and ingested pages). Use for questions about the user's own documents, notes, or previously ingested material.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+      },
+      required: ["query"],
+    },
+  },
+};
+
+// Tools allowed by the current toggles. document_search needs a Hive URL.
+function enabledTools() {
+  const tools = [];
+  if (state.cfg.webSearch) tools.push(WEB_SEARCH_TOOL);
+  if (state.cfg.docSearch && state.cfg.hiveUrl) tools.push(DOC_SEARCH_TOOL);
+  return tools;
 }
 
-// Format results into the context block appended to the user prompt
-// (same "Context: '...'" convention the llama.cui server used).
+// Nudge appended to the system prompt when tools are offered — helps models
+// without a tool-aware chat template actually use them.
+const TOOL_HINT =
+  "\n\nYou have search tools available. Use web_search for anything time-sensitive or outside your knowledge, and document_search for questions about the user's own documents. Answer directly when no search is needed.";
+
+// Run one tool call; format results for the model. Failures become an error
+// string in the tool message so the model can react instead of stalling.
+async function executeToolCall(call) {
+  const name = (call.function && call.function.name) || "";
+  let args = {};
+  try { args = JSON.parse((call.function && call.function.arguments) || "{}"); } catch (e) {}
+  const query = String(args.query || "").trim();
+  if (!query) return { text: "Error: missing 'query' argument.", results: [] };
+  try {
+    let results;
+    if (name === "web_search") results = await searchWeb(query);
+    else if (name === "document_search") results = await searchHive(query);
+    else return { text: `Error: unknown tool '${name}'.`, results: [] };
+    if (!results.length) return { text: `No results for "${query}".`, results: [] };
+    return { text: buildContextText(results), results };
+  } catch (e) {
+    return { text: `Error: ${e.message}`, results: [] };
+  }
+}
+
+// Tool rounds per message before forcing a final answer without tools.
+const MAX_TOOL_ROUNDS = 4;
+
+// Tool-calling loop: stream with the allowed tools offered; whenever the
+// model asks for tool calls, run them, feed the results back as tool
+// messages and stream again — until it answers without tools, the stop
+// button is pressed, or the round budget runs out (then one last answer is
+// requested from the accumulated tool results).
+async function runToolLoop(baseMessages, tools) {
+  const messages = baseMessages.map((m) => ({ ...m }));
+  messages[0].content += TOOL_HINT;
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    if (state.abort && state.abort.signal.aborted) return; // stop pressed
+    if (round > 0 && state.thinkOpen) state.bufferText += "\n"; // separate rounds inside the think block
+    const { toolCalls } = await streamOllama(messages, { tools });
+    if (!toolCalls.length) return; // model answered without tools
+    messages.push({ role: "assistant", content: null, tool_calls: toolCalls });
+    for (const call of toolCalls) {
+      const name = (call.function && call.function.name) || "";
+      let query = "";
+      try { query = String((JSON.parse((call.function && call.function.arguments) || "{}") || {}).query || ""); } catch (e) {}
+      flashStatus(name === "document_search" ? "Searching documents…" : "Searching the web…");
+      const { text, results } = await executeToolCall(call);
+      messages.push({ role: "tool", tool_call_id: call.id, content: text });
+      addEmbedCards(results);
+    }
+  }
+  // Round budget exhausted — one final answer from the tool results.
+  await streamOllama(messages);
+}
+
+// Format search results into the text block fed back to the model as a tool
+// message (same "[title (url)]\ncontent" convention the old RAG context used).
 function buildContextText(results) {
   const MAX = 16000;
   let out = "";
@@ -691,6 +827,31 @@ function embedCard(result) {
   a.title = result.href;
   card.appendChild(a);
   return card;
+}
+
+// Append source cards to the live bot tile as tool results arrive (the tile
+// is created empty when a tool-enabled generation starts).
+function addEmbedCards(results) {
+  if (!results || !results.length) return;
+  const tile =
+    (state.currentTile instanceof Element && state.currentTile.closest(".bot-tile")) ||
+    state.lastBotTile;
+  if (!tile) return;
+  let embedEl = tile.querySelector(".embedding");
+  if (!embedEl) {
+    embedEl = document.createElement("div");
+    embedEl.className = "embedding";
+    embedEl.title = "Double click to expand";
+    embedEl.ondblclick = () => {
+      embedEl.style.maxHeight = embedEl.style.maxHeight === "40px" ? "none" : "40px";
+      embedEl.style.overflow = embedEl.style.maxHeight === "none" ? "visible" : "hidden";
+    };
+    const header = tile.querySelector(".tileheader");
+    if (header) header.after(embedEl);
+    else tile.prepend(embedEl);
+  }
+  embedEl.style.display = "";
+  results.slice(0, 5).forEach((r) => embedEl.appendChild(embedCard(r)));
 }
 
 // ─────────────── clipboard ───────────────
@@ -924,7 +1085,9 @@ function loadChat(id) {
   for (const m of sorted) {
     if (m.user) createUserTile(renderMarkdown(m.user));
     if (m.bot) {
-      createBotTile(m.bot, m.embedding || []);
+      // Stored raw (state.bufferText) — render like live generation does,
+      // or reload shows literal **/##/fences and swallows <think> tags.
+      createBotTile(renderMarkdown(m.bot), m.embedding || []);
       if (m.stats) onSavedStats(m.stats);
     }
   }
@@ -967,38 +1130,53 @@ function sendMessage() {
   runGeneration(text);
 }
 
-// Full generation pipeline: gather RAG context, create the bot tile, then
-// stream the answer from Ollama.
+// Full generation pipeline: create the bot tile, then stream the answer.
+// Search toggles on → the matching tools are offered and the model decides
+// per message whether to call them (runToolLoop). A tools request the
+// backend rejects (old chat template, proxy…) falls back to one plain
+// answer without tools.
 async function runGeneration(text) {
   state.genStart = performance.now();
   state.genTokens = 0;
   state.lastEval = 0;
   state.doneInfo = null;
+  state.thinkOpen = false;
 
-  let results = [];
-  try {
-    results = await gatherContext(text);
-  } catch (e) { /* context is optional — proceed without it */ }
-
-  createBotTile("", results);
-
-  const context = results.length ? buildContextText(results) : "";
-  const userContent = text + (context ? `  \n Context: '${context}'` : "");
-  pushHistory("user", userContent);
+  createBotTile("", []);
+  pushHistory("user", text);
   const messages = [
     { role: "system", content: state.cfg.systemPrompt },
     ...historyFor(state.currentChat),
   ];
 
-  try {
-    await streamOllama(messages);
-  } catch (e) {
-    if (e.name !== "AbortError") {
-      console.error("Ollama error:", e.message);
-      state.bufferText += `
+  const tools = enabledTools();
+  let answered = false;
+  if (tools.length) {
+    try {
+      await runToolLoop(messages, tools);
+      answered = true;
+    } catch (e) {
+      if (e.name === "AbortError") {
+        answered = true; // user pressed stop
+      } else {
+        console.warn("Tool-enabled request failed, retrying without tools:", e.message);
+        state.bufferText = ""; // drop the partial round
+        state.thinkOpen = false; // the dropped round may have left a think block open
+        paintTile();
+      }
+    }
+  }
+  if (!answered) {
+    try {
+      await streamOllama(messages);
+    } catch (e) {
+      if (e.name !== "AbortError") {
+        console.error("Ollama error:", e.message);
+        state.bufferText += `
 
 **Error:** ${e.message}
 `;
+      }
     }
   }
   finishGeneration();
@@ -1006,6 +1184,9 @@ async function runGeneration(text) {
 
 function finishGeneration() {
   state.abort = null;
+  // A stream that ended inside a think block (reasoning-only reply) would
+  // render as an endless "Thinking…" — close it so the tile settles.
+  if (state.thinkOpen) { state.bufferText += "\n</think>\n\n"; state.thinkOpen = false; }
   paintTile();
   persistBotReply();
   const reply = stripThinking(state.bufferText);
@@ -1604,10 +1785,10 @@ function stopCapture() {
 
 // ─────────────── settings ───────────────
 // Show only the URL field belonging to the selected backend, so switching
-// Ollama ⇄ llama.cpp ⇄ LM Studio flips the visible endpoint (:11434 ⇄ :9931
-// ⇄ :1234) instead of offering three URLs at once. All values are kept and
-// saved independently.
-const BACKEND_URL_FIELDS = { ollama: "cfg-ollama-url", llamacpp: "cfg-llamacpp-url", lmstudio: "cfg-lmstudio-url" };
+// Ollama ⇄ llama.cpp ⇄ LM Studio ⇄ Strata flips the visible endpoint
+// (:11434 ⇄ :9931 ⇄ :1234 ⇄ :8090) instead of offering every URL at once.
+// All values are kept and saved independently.
+const BACKEND_URL_FIELDS = { ollama: "cfg-ollama-url", llamacpp: "cfg-llamacpp-url", lmstudio: "cfg-lmstudio-url", strata: "cfg-strata-url" };
 function showBackendFields() {
   const active = BACKEND_URL_FIELDS[$("cfg-backend").value] || "cfg-ollama-url";
   for (const id of Object.values(BACKEND_URL_FIELDS)) {
@@ -1617,10 +1798,11 @@ function showBackendFields() {
 
 function openSettings() {
   const c = state.cfg;
-  $("cfg-backend").value = c.backend === "llamacpp" || c.backend === "lmstudio" ? c.backend : "ollama";
+  $("cfg-backend").value = OPENAI_BACKENDS[c.backend] ? c.backend : "ollama";
   $("cfg-ollama-url").value = c.ollamaUrl;
   $("cfg-llamacpp-url").value = c.llamaCppUrl;
   $("cfg-lmstudio-url").value = c.lmstudioUrl;
+  $("cfg-strata-url").value = c.strataUrl;
   showBackendFields();
   $("cfg-models").innerHTML = ""; // populated by refreshCfgModels()
   $("cfg-system").value = c.systemPrompt;
@@ -1691,6 +1873,7 @@ async function refreshCfgModels() {
       ollamaUrl: $("cfg-ollama-url").value.trim() || DEFAULTS.ollamaUrl,
       llamaCppUrl: $("cfg-llamacpp-url").value.trim() || DEFAULTS.llamaCppUrl,
       lmstudioUrl: $("cfg-lmstudio-url").value.trim() || DEFAULTS.lmstudioUrl,
+      strataUrl: $("cfg-strata-url").value.trim() || DEFAULTS.strataUrl,
     });
     select.innerHTML = models
       .map((m) => `<option value="${m.name}"${m.name === state.cfg.model ? " selected" : ""}>${m.display}</option>`)
@@ -1705,10 +1888,11 @@ function closeSettings() { $("settings").classList.remove("show"); }
 async function saveSettings() {
   const c = state.cfg;
   const b = $("cfg-backend").value;
-  c.backend = b === "llamacpp" || b === "lmstudio" ? b : "ollama";
+  c.backend = OPENAI_BACKENDS[b] ? b : "ollama";
   c.ollamaUrl = $("cfg-ollama-url").value.trim() || DEFAULTS.ollamaUrl;
   c.llamaCppUrl = $("cfg-llamacpp-url").value.trim() || DEFAULTS.llamaCppUrl;
   c.lmstudioUrl = $("cfg-lmstudio-url").value.trim() || DEFAULTS.lmstudioUrl;
+  c.strataUrl = $("cfg-strata-url").value.trim() || DEFAULTS.strataUrl;
   c.model = $("cfg-models").value;
   c.systemPrompt = $("cfg-system").value;
   c.temperature = parseFloat($("cfg-temp").value);
@@ -1748,15 +1932,13 @@ async function testConnection() {
   try {
     let msg;
     const backend = $("cfg-backend").value;
-    if (backend === "llamacpp" || backend === "lmstudio") {
-      const isStudio = backend === "lmstudio";
-      const label = isStudio ? "LM Studio" : "llama.cpp";
-      const url = (isStudio ? $("cfg-lmstudio-url").value : $("cfg-llamacpp-url").value).trim()
-        || (isStudio ? DEFAULTS.lmstudioUrl : DEFAULTS.llamaCppUrl);
+    const ob = OPENAI_BACKENDS[backend];
+    if (ob) {
+      const url = $(BACKEND_URL_FIELDS[backend]).value.trim() || DEFAULTS[ob.urlKey];
       const res = await fetch(base(url) + "/v1/models");
-      if (!res.ok) throw new Error(`${label} API error: ${res.status}`);
+      if (!res.ok) throw new Error(`${ob.label} API error: ${res.status}`);
       const data = await res.json();
-      msg = `${label} OK — ${(data.data || []).length} model(s)`;
+      msg = `${ob.label} OK — ${(data.data || []).length} model(s)`;
     } else {
       const url = $("cfg-ollama-url").value.trim() || DEFAULTS.ollamaUrl;
       const res = await fetch(base(url) + "/api/tags");
@@ -1969,6 +2151,18 @@ function wire() {
     saveConfig();
   };
 
+  // 🌐/📄 toggles: permission gates for the model's search tools — the model
+  // decides per message when to use an allowed tool. Persisted with the rest
+  // of the config.
+  $("webembedcheck").addEventListener("change", (e) => {
+    state.cfg.webSearch = e.target.checked;
+    saveConfig();
+  });
+  $("embedcheck").addEventListener("change", (e) => {
+    state.cfg.docSearch = e.target.checked;
+    saveConfig();
+  });
+
   const ta = $("messageInput");
   ta.addEventListener("input", autoResize);
   ta.addEventListener("keydown", (e) => {
@@ -1991,6 +2185,7 @@ async function init() {
     };
   }
   await loadConfig();
+  syncSearchToggles();
   newChat();
   listGenerate();
   refreshModels();

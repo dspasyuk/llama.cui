@@ -49,11 +49,11 @@
       <!-- Input -->
       <div class="input-wrapper">
         <div class="switchholder">
-          <label class="switch" id="webembedcheckcon" title="Enable Web Search">
+          <label class="switch" id="webembedcheckcon" title="Let the model search the web when it needs to">
             <input id="webembedcheck" type="checkbox" />
             <span class="slider"><i class="fas fa-globe switchicon"></i></span>
           </label>
-          <label class="switch" id="embedcheckcon" title="Enable Document Search">
+          <label class="switch" id="embedcheckcon" title="Let the model search your documents when it needs to">
             <input id="embedcheck" type="checkbox" />
             <span class="slider"><i class="fas fa-file switchicon"></i></span>
           </label>
@@ -80,6 +80,7 @@
               <option value="ollama">Ollama</option>
               <option value="llamacpp">llama.cpp server</option>
               <option value="lmstudio">LM Studio</option>
+              <option value="strata">Strata</option>
             </select>
           </div>
           <div class="field">
@@ -93,6 +94,10 @@
           <div class="field">
             <label>LM Studio URL</label>
             <input type="text" id="cfg-lmstudio-url" placeholder="http://127.0.0.1:1234" />
+          </div>
+          <div class="field">
+            <label>Strata URL</label>
+            <input type="text" id="cfg-strata-url" placeholder="http://localhost:8090" />
           </div>
           <div class="field">
             <label>Model</label>

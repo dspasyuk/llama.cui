@@ -23,7 +23,7 @@ async function registerOriginStripRules() {
   const hosts = new Set(["localhost", "127.0.0.1"]);
   try {
     const { llcuiConfig } = await browser.storage.local.get("llcuiConfig");
-    for (const key of ["ollamaUrl", "hiveUrl"]) {
+    for (const key of ["ollamaUrl", "strataUrl", "hiveUrl"]) {
       const url = llcuiConfig && llcuiConfig[key];
       if (!url) continue;
       try {

@@ -158,7 +158,12 @@ ser.init = function () {
     "/login",
     async (req, res) => {
       const sessionID = req.sessionID;
-      if (!config.login) return res.redirect("/");
+      if (!config.login) {
+        // Extension clients (XHR) need the session id in a JSON body so they
+        // can authenticate the socket; the web UI keeps the redirect.
+        if (req.xhr) return res.json({ success: true, sessionID });
+        return res.redirect("/");
+      }
       const username = req.body.username;
       const password = req.body.password;
       try {
