@@ -2,8 +2,9 @@ import axios from 'axios';
 import Scraper from './webscraper.js';
 
 class GOOG {
-  constructor() {
-    this.baseUrl = 'https://www.googleapis.com/customsearch/v1';
+  constructor(baseUrl) {
+    const raw = (baseUrl || process.env.GOOGLE_CSE_BASE_URL || 'https://www.googleapis.com/customsearch/v1').trim();
+    this.baseUrl = raw || 'https://www.googleapis.com/customsearch/v1';
   }
 
   async searchGoogle(keywords, apiKey, SearchEngineID, num = 4) {
